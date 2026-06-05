@@ -10,6 +10,7 @@ import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.*;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.util.UriComponentsBuilder;
 
@@ -21,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Supplier;
 
 @Slf4j
 @Component
@@ -58,8 +60,11 @@ public class NeteaseMusicClient {
                 .build()
                 .encode()
                 .toUri();
-        ResponseEntity<String> response = restTemplate.exchange(uri, HttpMethod.GET, new HttpEntity<>(buildHeaders()), String.class);
-        List<SearchSongResult> candidates = parseCandidates(response.getBody());
+        String body = executeWithRetry(() ->
+                restTemplate.exchange(uri, HttpMethod.GET, new HttpEntity<>(buildHeaders()), String.class),
+                "searchBestMatch"
+        ).getBody();
+        List<SearchSongResult> candidates = parseCandidates(body);
         SearchSongResult best = null;
         for (SearchSongResult candidate : candidates) {
             double score = calculateScore(spotifyTrack, candidate);
@@ -115,11 +120,11 @@ public class NeteaseMusicClient {
                 .build()
                 .encode()
                 .toUri();
-        ResponseEntity<String> response = restTemplate.exchange(uri, HttpMethod.GET, new HttpEntity<>(buildHeaders()), String.class);
-        if (!response.getStatusCode().is2xxSuccessful()) {
-            throw new IllegalStateException("调用网易云喜欢接口失败");
-        }
-        log.info("网易云喜欢接口调用完成, songId={}, httpStatus={}", songId, response.getStatusCodeValue());
+        executeWithRetry(() ->
+                restTemplate.exchange(uri, HttpMethod.GET, new HttpEntity<>(buildHeaders()), String.class),
+                "likeSong"
+        );
+        log.info("网易云喜欢接口调用完成, songId={}", songId);
     }
 
     public long getCurrentUserId() {
@@ -137,6 +142,62 @@ public class NeteaseMusicClient {
         boolean liked = likedSongIds.contains(songId);
         log.info("网易云喜欢校验结果, userId={}, songId={}, liked={}", userId, songId, liked);
         return liked;
+    }
+
+    /**
+     * 判断异常是否为网易云 API 频率限制。
+     */
+    private boolean isRateLimited(Exception e) {
+        if (e instanceof HttpClientErrorException) {
+            HttpClientErrorException httpEx = (HttpClientErrorException) e;
+            if (httpEx.getStatusCode() == HttpStatus.METHOD_NOT_ALLOWED) {
+                String body = httpEx.getResponseBodyAsString();
+                return body != null && body.contains("操作频繁");
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 带重试的执行器：遇到频率限制时等待并重试，超时等网络异常也会重试。
+     */
+    private <T> T executeWithRetry(Supplier<T> action, String operation) {
+        int maxRetries = neteaseSyncProperties.getMaxRetries();
+        long retryDelayMs = neteaseSyncProperties.getRateLimitRetryDelayMs();
+        for (int attempt = 0; attempt <= maxRetries; attempt++) {
+            try {
+                return action.get();
+            } catch (Exception e) {
+                boolean isRateLimit = isRateLimited(e);
+                if (attempt < maxRetries && (isRateLimit || isRetryableNetworkError(e))) {
+                    long delay = isRateLimit ? retryDelayMs : 2000L;
+                    log.warn("网易云 {} 请求失败 ({}), {}ms 后重试, attempt={}/{}",
+                            operation, isRateLimit ? "频率限制" : "网络异常", delay, attempt + 1, maxRetries, e);
+                    try {
+                        Thread.sleep(delay);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("重试被中断", ie);
+                    }
+                } else {
+                    throw e instanceof RuntimeException ? (RuntimeException) e : new IllegalStateException("网易云 " + operation + " 请求失败", e);
+                }
+            }
+        }
+        throw new IllegalStateException("网易云 " + operation + " 请求失败：超过最大重试次数");
+    }
+
+    /**
+     * 判断是否为可重试的网络异常（连接超时、读取超时等）。
+     */
+    private boolean isRetryableNetworkError(Exception e) {
+        String msg = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
+        if (e instanceof org.springframework.web.client.ResourceAccessException) {
+            return true;
+        }
+        return msg.contains("timeout") || msg.contains("timed out")
+                || msg.contains("connection") || msg.contains("connect")
+                || msg.contains("refused") || msg.contains("reset");
     }
 
     private HttpHeaders buildHeaders() {

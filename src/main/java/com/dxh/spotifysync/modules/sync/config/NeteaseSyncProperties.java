@@ -25,4 +25,19 @@ public class NeteaseSyncProperties {
      * 结果分数阈值，0~1。
      */
     private double minScore = 0.75D;
+
+    /**
+     * 请求间隔（毫秒），避免触发网易云 API 频率限制。
+     */
+    private long requestDelayMs = 1000L;
+
+    /**
+     * 触发频率限制后的重试等待时间（毫秒）。
+     */
+    private long rateLimitRetryDelayMs = 5000L;
+
+    /**
+     * 频率限制触发时的最大重试次数。
+     */
+    private int maxRetries = 3;
 }

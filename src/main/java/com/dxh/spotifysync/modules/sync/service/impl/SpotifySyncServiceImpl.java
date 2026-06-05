@@ -4,6 +4,7 @@ import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.dxh.spotifysync.modules.sync.config.SpotifySyncProperties;
+import com.dxh.spotifysync.modules.sync.config.NeteaseSyncProperties;
 import com.dxh.spotifysync.modules.sync.mapper.SpotifySyncAccountMapper;
 import com.dxh.spotifysync.modules.sync.mapper.TrackSyncRecordMapper;
 import com.dxh.spotifysync.modules.sync.model.SpotifySyncAccount;
@@ -13,11 +14,13 @@ import com.dxh.spotifysync.modules.sync.service.netease.NeteaseMusicClient;
 import com.dxh.spotifysync.modules.sync.service.spotify.SpotifyApiClient;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.scheduling.annotation.Async;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 @Slf4j
@@ -36,6 +39,7 @@ public class SpotifySyncServiceImpl implements SpotifySyncService {
     private final SpotifyApiClient spotifyApiClient;
     private final NeteaseMusicClient neteaseMusicClient;
     private final SpotifySyncProperties spotifySyncProperties;
+    private final NeteaseSyncProperties neteaseSyncProperties;
     private final StringRedisTemplate stringRedisTemplate;
 
     public SpotifySyncServiceImpl(SpotifySyncAccountMapper spotifySyncAccountMapper,
@@ -43,12 +47,14 @@ public class SpotifySyncServiceImpl implements SpotifySyncService {
                                   SpotifyApiClient spotifyApiClient,
                                   NeteaseMusicClient neteaseMusicClient,
                                   SpotifySyncProperties spotifySyncProperties,
+                                  NeteaseSyncProperties neteaseSyncProperties,
                                   StringRedisTemplate stringRedisTemplate) {
         this.spotifySyncAccountMapper = spotifySyncAccountMapper;
         this.trackSyncRecordMapper = trackSyncRecordMapper;
         this.spotifyApiClient = spotifyApiClient;
         this.neteaseMusicClient = neteaseMusicClient;
         this.spotifySyncProperties = spotifySyncProperties;
+        this.neteaseSyncProperties = neteaseSyncProperties;
         this.stringRedisTemplate = stringRedisTemplate;
     }
 
@@ -91,16 +97,21 @@ public class SpotifySyncServiceImpl implements SpotifySyncService {
         return result;
     }
 
+    @Async("syncExecutor")
     @Override
-    public Map<String, Object> syncLikedTracks() {
+    public CompletableFuture<Void> syncLikedTracks() {
         if (!Boolean.TRUE.equals(stringRedisTemplate.opsForValue().setIfAbsent(LOCK_KEY, "1", 60, TimeUnit.SECONDS))) {
-            Map<String, Object> locked = new LinkedHashMap<>();
-            locked.put("message", "已有同步任务在执行");
-            locked.put("locked", true);
-            return locked;
+            log.info("同步任务已在执行中，跳过本次请求");
+            return CompletableFuture.completedFuture(null);
         }
         try {
-            return doSyncLikedTracks();
+            doSyncLikedTracks();
+            return CompletableFuture.completedFuture(null);
+        } catch (Exception e) {
+            log.error("后台同步任务异常", e);
+            CompletableFuture<Void> future = new CompletableFuture<>();
+            future.completeExceptionally(e);
+            return future;
         } finally {
             stringRedisTemplate.delete(LOCK_KEY);
         }
@@ -178,7 +189,8 @@ public class SpotifySyncServiceImpl implements SpotifySyncService {
         log.info("检测到待同步歌曲数, accountKey={}, pending={}, watermark={}",
                 spotifySyncProperties.getAccountKey(), newTracks.size(), account.getLastSyncedAddedAt());
 
-        for (SpotifyApiClient.SpotifySavedTrackItem item : newTracks) {
+        for (int i = 0; i < newTracks.size(); i++) {
+            SpotifyApiClient.SpotifySavedTrackItem item = newTracks.get(i);
             Map<String, Object> detail = buildDetail(item);
             TrackSyncRecord existingRecord = findRecord(item, account);
             if (existingRecord != null && isTerminal(existingRecord.getSyncStatus())) {
@@ -227,6 +239,15 @@ public class SpotifySyncServiceImpl implements SpotifySyncService {
                 details.add(detail);
                 markAccountStatus(account, STATUS_FAILED, truncateError(e.getMessage()));
                 break;
+            }
+            // 请求间隔，避免触发网易云 API 频率限制
+            if (i < newTracks.size() - 1 && neteaseSyncProperties.getRequestDelayMs() > 0) {
+                try {
+                    Thread.sleep(neteaseSyncProperties.getRequestDelayMs());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
         }
 

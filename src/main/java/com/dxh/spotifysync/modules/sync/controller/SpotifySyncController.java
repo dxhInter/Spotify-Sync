@@ -48,10 +48,14 @@ public class SpotifySyncController {
         return CommonResult.success(spotifySyncService.handleCallback(code, state));
     }
 
-    @ApiOperation("手动执行一次同步")
+    @ApiOperation("手动执行一次同步（异步，通过 /status 查看进度）")
     @PostMapping("/sync")
     public CommonResult<Map<String, Object>> sync() {
-        return CommonResult.success(spotifySyncService.syncLikedTracks());
+        spotifySyncService.syncLikedTracks();
+        Map<String, Object> data = new HashMap<>();
+        data.put("message", "同步任务已启动");
+        data.put("locked", false);
+        return CommonResult.success(data);
     }
 
     @ApiOperation("查看同步状态")

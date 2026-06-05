@@ -2,6 +2,7 @@ package com.dxh.spotifysync.modules.sync.service;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 public interface SpotifySyncService {
 
@@ -9,7 +10,7 @@ public interface SpotifySyncService {
 
     Map<String, Object> handleCallback(String code, String state);
 
-    Map<String, Object> syncLikedTracks();
+    CompletableFuture<Void> syncLikedTracks();
 
     Map<String, Object> getStatus();
 

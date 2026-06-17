@@ -29,7 +29,7 @@ public class NeteaseSyncProperties {
     /**
      * 请求间隔（毫秒），避免触发网易云 API 频率限制。
      */
-    private long requestDelayMs = 1000L;
+    private long requestDelayMs = 500L;
 
     /**
      * 触发频率限制后的重试等待时间（毫秒）。
